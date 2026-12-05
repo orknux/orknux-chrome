@@ -4,6 +4,38 @@ Each release's section is its notes, on GitHub, on orknux.ai and in the
 Chrome Web Store. Written before the tag: the release workflow refuses a tag
 with no section here, and one that is not `manifest.json`'s version.
 
+## 1.0.8
+
+### Added
+
+- Your agent can gather a whole list in one go (`browser_query` with
+  `collect`): the page, or the box the list sits in, is scrolled to its end and
+  every match is kept once, by its address. For shops that keep only the
+  products near the view on the page, where one look saw a dozen of a hundred.
+- Whole texts when asked (`textLength`), and a part of a page's embedded JSON
+  (`json`, a path like `itemListElement.*.name`): what a shop puts in a script
+  for search engines, or the data it first drew the page from, read in one
+  call. A text cut at 300 characters now says so, and how to have it whole.
+- `browser_query` says when its matches look doubled - a product's picture and
+  its name linking to the same page - and when the page seems to draw only what
+  is near the view.
+
+### Fixed
+
+- Switching Chrome windows no longer disconnects your browser. The connection
+  was kept by the side panel, a page Chrome slows down when its window is
+  minimized or covered, and it stopped asking for work while one command ran -
+  so a command that took too long, or never ended, read on the server as a
+  browser gone. It is kept by the extension itself now; every window's panel
+  shows it, and the browser is lent until the last panel is closed.
+- A screenshot of a window that is not being drawn answers in words after
+  fifteen seconds rather than never, and no command can hold up the
+  connection for more than forty.
+- Scrolling and gathering bring the agent's tab to the front of its own
+  window first: a tab behind another is not drawn, and a list that loads as it
+  scrolls loaded nothing there. Where the whole window is minimized or covered,
+  the answer says so.
+
 ## 1.0.7
 
 ### Added

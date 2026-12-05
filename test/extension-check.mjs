@@ -21,6 +21,7 @@ const waiting = new Map();
 const pollers = [];
 const paired = [];
 let failures = 0;
+let polls = 0;
 
 function check(what, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${what}${detail ? ' - ' + detail : ''}`);
@@ -37,7 +38,43 @@ const PAGE = `<!doctype html><title>Form page</title>
 <table id="nutrition"><tr><td>Energy</td><td>190 kJ</td></tr><tr><td>Carbohydrate</td><td>4.8 g</td></tr><tr><td>Protein</td><td>3.2 g</td></tr></table>
 <span data-sku="A-17" hidden>kept out of sight</span>
 <div id="pane" style="height:60px;overflow:auto"><button id="inner">Inside the pane</button><div style="height:400px"></div><button id="deep">Deep in the pane</button></div>
+<script type="application/ld+json">${JSON.stringify({ '@type': 'ItemList', itemListElement: Array.from({ length: 40 }, (_, i) => ({ position: i + 1, name: `Lactose-free product number ${i + 1}, with a long name` })) })}</script>
+<script>window.__STATE__ = ${JSON.stringify({ products: { a1: { id: 'a1', name: 'Milk', price: 4.15 }, b2: { id: 'b2', name: 'Kefir', price: 3.5 } } })};</script>
 <div style="height:4000px"></div><p>The very end</p>`;
+
+/**
+ * A shop's grid as Auchan draws one: 150 products, each tile linking to its
+ * product twice - the picture and the name - and only the tiles near the view
+ * kept in the DOM, redrawn on every scroll. In the window, or in a box of its
+ * own with ?box.
+ */
+const ITEMS = 150;
+const virtualPage = (box) => `<!doctype html><title>Virtual list</title><style>body{margin:0}
+  #list{position:relative;height:${ITEMS * 100}px} .tile{position:absolute;left:0;right:0;height:100px}
+  ${box ? '#pane{height:600px;overflow:auto}' : ''}</style>
+<h1>Products</h1>
+${box ? '<div id="pane">' : ''}<div id="list"></div>${box ? '</div>' : ''}
+<footer style="height:300px">Footer</footer>
+<script>
+  const list = document.getElementById('list');
+  const scroller = ${box ? "document.getElementById('pane')" : 'window'};
+  function draw() {
+    const top = ${box ? 'scroller.scrollTop' : 'scrollY - list.offsetTop'};
+    const height = ${box ? 'scroller.clientHeight' : 'innerHeight'};
+    const first = Math.max(0, Math.floor((top - 100) / 100));
+    const last = Math.min(${ITEMS} - 1, Math.ceil((top + height + 100) / 100));
+    list.replaceChildren(...Array.from({ length: last - first + 1 }, (_, k) => {
+      const i = first + k;
+      const tile = document.createElement('div');
+      tile.className = 'tile';
+      tile.style.top = (i * 100) + 'px';
+      tile.innerHTML = '<a class="item" href="/products/' + i + '"><img alt="" width="10" height="10"></a> <a class="item" href="/products/' + i + '">Product ' + i + '</a>';
+      return tile;
+    }));
+  }
+  scroller.addEventListener('scroll', draw);
+  draw();
+</script>`;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -46,6 +83,7 @@ const server = http.createServer(async (req, res) => {
     res.end(body === undefined ? '' : JSON.stringify(body));
   };
   if (url.pathname === '/page.html') return res.end(PAGE);
+  if (url.pathname === '/virtual.html') return res.end(virtualPage(url.searchParams.has('box')));
   if (url.pathname === '/second.html') return res.end('<title>Second</title><p>Second page here</p>');
   if (url.pathname === '/api/client/compatibility') return send(200, { product: 'Orknux', server: '1.3.6', serverMajor: 1, compatible: true, reason: null });
   if (url.pathname === '/api/clients/pair' && req.method === 'POST') {
@@ -58,6 +96,7 @@ const server = http.createServer(async (req, res) => {
   if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: 'no' });
   if (url.pathname === '/api/browser/hello') return send(200, { user: 'alice' });
   if (url.pathname === '/api/browser/next') {
+    polls++;
     if (queue.length) return send(200, queue.shift());
     const timer = setTimeout(() => {
       pollers.splice(pollers.indexOf(poller), 1);
@@ -68,6 +107,12 @@ const server = http.createServer(async (req, res) => {
       send(200, command);
     };
     pollers.push(poller);
+    // A poll the extension gave up on - it disconnected - must not be handed the next command.
+    res.on('close', () => {
+      clearTimeout(timer);
+      const at = pollers.indexOf(poller);
+      if (at >= 0) pollers.splice(at, 1);
+    });
     return;
   }
   const answer = /^\/api\/browser\/answers\/(.+)$/.exec(url.pathname);
@@ -295,6 +340,27 @@ try {
     await agentPage.waitForTimeout(1600);
   }
 
+  {
+    // A script's JSON, cut at 300 characters unless asked whole - the cut said, with how to have it all.
+    const cut = (await command('query', { selector: 'script[type="application/ld+json"]' })).result;
+    check('a long text is trimmed, and the answer says how long it is and how to have it whole',
+      cut.matches[0]?.text.length === 301 && cut.matches[0].fullLength > 300 && /trimmed at 300/.test(cut.note ?? '') && /textLength/.test(cut.note ?? ''),
+      JSON.stringify(cut).slice(0, 400));
+    const whole = (await command('query_read', { selector: 'script[type="application/ld+json"]', textLength: 20000, maxCharacters: 20000 })).result;
+    let list = null;
+    try { list = JSON.parse(whole.matches[0]?.text ?? ''); } catch {}
+    check('textLength has the whole of it, which reads as JSON', list?.itemListElement?.length === 40 && !whole.matches[0].fullLength && !/trimmed/.test(whole.note ?? ''),
+      JSON.stringify(whole).slice(0, 300));
+    const names = (await command('query_read', { selector: 'script[type*=json]', json: 'itemListElement.*.name', maxCharacters: 20000 })).result;
+    check('json answers a part of a script\'s JSON', Array.isArray(names.matches[0]?.json) && names.matches[0].json.length === 40 &&
+      names.matches[0].json[39] === 'Lactose-free product number 40, with a long name' && names.matches[0].text === undefined, JSON.stringify(names).slice(0, 300));
+    const state = (await command('query_read', { selector: 'script', text: '__STATE__', json: 'products.*.{name,price}' })).result;
+    check('and of a name = JSON assignment, picking fields', JSON.stringify(state.matches[0]?.json) === JSON.stringify([{ name: 'Milk', price: 4.15 }, { name: 'Kefir', price: 3.5 }]),
+      JSON.stringify(state));
+    const notJson = (await command('query_read', { selector: 'h1', json: 'a' })).result;
+    check('text that is not JSON is said so', /not JSON/.test(notJson.matches[0]?.jsonError ?? ''), JSON.stringify(notJson));
+  }
+
   const scrolled = (await command('scroll', { direction: 'down' })).result;
   check('scroll moves down the page', scrolled.scrolledTo > 0, JSON.stringify(scrolled));
 
@@ -356,6 +422,53 @@ try {
   const none = (await command('tabs')).result;
   check('close closes it', none.tabs.length === 0, JSON.stringify(none));
 
+  {
+    // The virtualized grid, in the window: a plain query sees a few tiles, each twice.
+    const grid = (await command('open', { url: `${BASE}/virtual.html` })).result;
+    const plain = (await command('query', { selector: 'a.item', tab: grid.tab })).result;
+    check('a query counting each tile twice says the matches share addresses', plain.count > 0 && plain.count <= 60 && /share an address/.test(plain.note ?? ''),
+      `${plain.count} ${plain.note}`);
+    await command('scroll_by', { direction: 'down', amount: 3000, tab: grid.tab });
+    const again = (await command('query', { selector: 'a.item', tab: grid.tab })).result;
+    check('asked again further down, it says the earlier matches are gone and points at collect',
+      /gone from the page/.test(again.note ?? '') && /collect: true/.test(again.note ?? ''), again.note);
+    await command('scroll_by', { direction: 'up', amount: 99999, tab: grid.tab });
+
+    // Collect, from a tab put behind another: it is brought to the front, or the page would draw nothing new.
+    const front = (await command('open', { url: `${BASE}/second.html` })).result;
+    const started = Date.now();
+    const all = (await command('query_collect', { selector: 'a.item', tab: grid.tab, limit: 200 })).result;
+    const hrefs = all.matches.map((match) => match.attributes?.href);
+    check('collect scrolls to the end and gathers every tile once, by its address',
+      all.count === ITEMS && new Set(hrefs).size === ITEMS && hrefs[0] === `${BASE}/products/0` && hrefs[ITEMS - 1] === `${BASE}/products/${ITEMS - 1}` &&
+      all.key === 'href' && all.atEnd === true && all.stopped === 'end' && all.scrolled === 'page' && all.steps > 5,
+      JSON.stringify({ ...all, matches: all.matches.length }));
+    const gone = all.matches.filter((match) => match.gone);
+    check('the ones the page has dropped are marked gone and carry no ref; the ones still drawn do',
+      gone.length > 100 && gone.every((match) => !match.ref) && all.matches.filter((match) => !match.gone).every((match) => /^e\d+$/.test(match.ref ?? '')) &&
+      /left the page/.test(all.note ?? ''), `${gone.length} gone; ${all.note}`);
+    check('in one call, well inside the server\'s wait', Date.now() - started < 30_000, `${Date.now() - started} ms`);
+    const few = (await command('query_collect', { selector: 'a.item', tab: grid.tab, limit: 3 })).result;
+    check('collect stops at limit and says so', few.matches.length === 3 && few.stopped === 'limit' && /limit/.test(few.note ?? ''), JSON.stringify(few).slice(0, 300));
+
+    const live = all.matches.find((match) => !match.gone);
+    const clicked = (await command('click', { ref: live.ref, tab: grid.tab })).result;
+    check('and a ref it gives is one a click takes', /\/products\/\d+$/.test(clicked?.url ?? ''), JSON.stringify(clicked));
+    await command('close', { tab: front.tab });
+
+    // The same grid in a box of its own: found by the matches, without being named.
+    await command('open', { url: `${BASE}/virtual.html?box`, tab: grid.tab });
+    const boxed = (await command('query_collect', { selector: 'a.item', tab: grid.tab, limit: 200 })).result;
+    check('collect scrolls the box the matches are in when the page does not scroll them',
+      boxed.count === ITEMS && boxed.scrolled === 'box' && boxed.atEnd === true, JSON.stringify({ ...boxed, matches: boxed.matches.length }));
+    const heading = (await command('query', { selector: 'a.item', tab: grid.tab, limit: 1 })).result.matches[0].ref;
+    const within = (await command('query_collect', { selector: 'a.item', tab: grid.tab, limit: 200, within: heading, key: 'text' })).result;
+    check('and within a ref, keyed by text when asked', within.count === ITEMS + 1 && within.key === 'text' && within.scrolled === 'box',
+      `${within.count} ${within.key} ${within.scrolled}`);
+    await command('close', { tab: grid.tab });
+  }
+
+
   const log = await panel.locator('#log li').allTextContents();
   check('the panel logs what was done', log.some((line) => line.includes('Clicked')), log.slice(0, 3).join(' | '));
 
@@ -369,6 +482,21 @@ try {
   check('a pairing link alone connects the panel', paired.length === 2, JSON.stringify(paired));
   check('and is split into the server and the credential', (await panel.inputValue('#server')) === BASE && (await panel.inputValue('#token')) === TOKEN,
     `${await panel.inputValue('#server')} / ${(await panel.inputValue('#token')).slice(0, 6)}`);
+
+  // Every window has its own side panel; each is a view of the one connection the worker keeps.
+  const other = await context.newPage();
+  await other.goto(`chrome-extension://${extensionId}/panel.html`);
+  await other.waitForFunction(() => document.getElementById('state').textContent.includes('alice'), null, { timeout: 10_000 });
+  check('a second window\'s panel shows the connection already there, without connecting again', paired.length === 2 && !(await other.isVisible('#connect')));
+  check('and the same log', (await other.locator('#log li').allTextContents()).some((line) => line.includes('Clicked')));
+  await panel.close();
+  const kept = (await command('tabs')).result;
+  check('closing one panel leaves the browser lent while another is open', Array.isArray(kept?.tabs), JSON.stringify(kept));
+  await other.close();
+  await new Promise((resolve) => setTimeout(resolve, 3000));
+  const asked = polls;
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+  check('closing the last panel takes the browser back: it stops asking for work', polls === asked, `${asked} then ${polls}`);
 } catch (failed) {
   check('the run finished', false, failed.message);
 }

@@ -39,11 +39,15 @@ bar, and it is lent no longer.
 
 ## How it works
 
-The panel holds a long poll open to `GET /api/browser/next` on your server. An
-agent's `browser_*` call is queued there for you; the panel takes it, does it
-through `chrome.debugger` (Chrome's debugging protocol), and posts the answer to
+The extension's service worker holds a long poll open to `GET
+/api/browser/next` on your server while a side panel is open. An agent's
+`browser_*` call is queued there for you; the worker takes it, does it through
+`chrome.debugger` (Chrome's debugging protocol), and posts the answer to
 `POST /api/browser/answers/{id}`. Nothing listens on your machine, so it works
-from wherever you can reach Orknux.
+from wherever you can reach Orknux. The panel is a view of that connection -
+every window's panel shows the same one - kept out of the panel because Chrome
+slows a page in a window that is minimized or covered, and a slowed connection
+looked like a lost one.
 
 A page is read from Chrome's accessibility tree: each control comes with a ref
 like `e42`, which is the element's DOM node id, so a click names the element

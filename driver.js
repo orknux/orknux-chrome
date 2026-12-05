@@ -12,6 +12,7 @@ import { QUERY_SOURCE, HELD, askedOf, answerOf } from './query.js';
 const PROTOCOL = '1.3';
 const LOAD_TIMEOUT_MS = 20_000;
 const SETTLE_MS = 400;
+const SHOT_TIMEOUT_MS = 15_000;
 // How long a mark stays on the page: long enough to be seen from across the
 // room, short enough that two clicks in a row do not pile up.
 const MARK_MS = 1500;
@@ -100,6 +101,13 @@ const KEYS = {
   Space: { code: 'Space', keyCode: 32, text: ' ', key: ' ' },
 };
 
+/** Says, on a scroll's answer, that the page is not drawn and so may not have loaded what the scroll should have. */
+function withHidden(answer, hidden) {
+  if (!hidden) return answer;
+  const said = 'The tab is not being drawn - the agent\'s window is minimized, or covered by another window - so the page may not load what scrolling should. Ask the person to keep the Orknux window visible.';
+  return { ...answer, hidden: true, note: answer.note ? `${answer.note} ${said}` : said };
+}
+
 /** A failure worded for the model, which is who reads it. */
 class Refused extends Error {}
 
@@ -116,6 +124,8 @@ export class Driver {
     this.tabs = new Set();
     this.lastTab = null;
     this.attached = new Set();
+    /** Per tab, what the last plain query matched, to notice a list that drops what scrolled away. */
+    this.queried = new Map();
     this.onUserStop = onUserStop;
     chrome.debugger.onDetach.addListener((source, reason) => {
       this.attached.delete(source.tabId);
@@ -125,6 +135,7 @@ export class Driver {
     });
     chrome.tabs.onRemoved.addListener((tabId) => {
       this.tabs.delete(tabId);
+      this.queried.delete(tabId);
       this.attached.delete(tabId);
       this.worlds.delete(tabId);
       if (this.lastTab === tabId) this.lastTab = null;
@@ -199,23 +210,37 @@ export class Driver {
     });
   }
 
-  async do_query({ selector, text, attributes, limit, tab, maxCharacters }) {
-    const asked = askedOf({ selector, text, attributes, limit });
+  async do_query({ selector, text, attributes, limit, tab, maxCharacters, collect, within, key, textLength, json, seconds }) {
+    const room = Number(maxCharacters) || 20_000;
+    const asked = askedOf({ selector, text, attributes, limit, collect, key, textLength, json, seconds, maxCharacters: room });
     if (!asked.selector) throw new Refused('Give a CSS selector, like a.product or table td.');
     const id = this.tabOf(tab);
     await this.attach(id);
+    // A page that is not drawn does not answer a scroll with what it would draw, so a collect needs its tab in front.
+    if (asked.collect) await this.front(id);
     const contextId = await this.markWorld(id);
-    const found = await this.send(id, 'Runtime.evaluate', {
-      expression: `(${QUERY_SOURCE})(${JSON.stringify(asked)})`,
-      contextId,
+    let objectId;
+    if (within != null && within !== '') {
+      const backendNodeId = this.nodeOf(within);
+      ({ object: { objectId } } = await this.send(id, 'DOM.resolveNode', { backendNodeId, executionContextId: contextId }));
+    } else {
+      ({ result: { objectId } } = await this.send(id, 'Runtime.evaluate', { expression: 'document', contextId }));
+    }
+    const found = await this.send(id, 'Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: QUERY_SOURCE,
+      arguments: [{ value: asked }],
+      awaitPromise: true,
       returnByValue: true,
     });
     if (found.exceptionDetails) {
       const said = found.exceptionDetails.exception?.description ?? found.exceptionDetails.text ?? 'it failed';
       throw new Refused(`That selector could not be run: ${said.split('\n')[0]}`);
     }
-    const { count, matches } = found.result.value;
-    // Each match's ref, from the elements the page kept: the node id a snapshot's refs are made of.
+    const value = found.result.value;
+    const { matches, keys } = value;
+    // Each match's ref, from the elements the page kept: the node id a snapshot's refs are made of. One the page
+    // has since taken out is held as null and gets none.
     if (matches.length) {
       const held = await this.send(id, 'Runtime.evaluate', { expression: `globalThis.${HELD}`, contextId });
       const { result: items } = await this.send(id, 'Runtime.getProperties', { objectId: held.result.objectId, ownProperties: true });
@@ -228,10 +253,32 @@ export class Driver {
       await this.send(id, 'Runtime.evaluate', { expression: `delete globalThis.${HELD}`, contextId }).catch(() => {});
     }
     const page = await chrome.tabs.get(id);
+    // What this selector matched last time on this page: matches that left while others arrived is a list
+    // drawn only near the view, which one query cannot see whole.
+    let lost = 0;
+    if (!asked.collect) {
+      const before = this.queried.get(id);
+      const now = new Set(keys);
+      if (before && before.url === page.url && before.selector === asked.selector && before.text === asked.text) {
+        const arrived = [...now].some((one) => !before.keys.has(one));
+        if (arrived) lost = [...before.keys].filter((one) => !now.has(one)).length;
+      }
+      this.queried.set(id, { url: page.url, selector: asked.selector, text: asked.text, keys: now });
+    }
     return answerOf({
-      tab: id, title: page.title, url: page.url, selector: asked.selector, count, matches,
-      maxCharacters: Number(maxCharacters) || 20_000,
+      tab: id, title: page.title, url: page.url, selector: asked.selector, found: value, matches,
+      maxCharacters: room, asked, lost,
     });
+  }
+
+  /** browser_query with what an extension before 1.0.8 would have ignored: scrolling to gather every match. */
+  async do_query_collect(args) {
+    return this.do_query({ ...args, collect: true });
+  }
+
+  /** browser_query asking for whole texts or a part of a script's JSON, which an older extension would have cut. */
+  async do_query_read(args) {
+    return this.do_query(args);
   }
 
   async do_click({ ref, tab }) {
@@ -295,6 +342,7 @@ export class Driver {
   async do_scroll({ direction, tab }) {
     const id = this.tabOf(tab);
     await this.attach(id);
+    const hidden = await this.front(id);
     const metrics = await this.send(id, 'Page.getLayoutMetrics', {});
     const view = metrics.cssVisualViewport ?? metrics.layoutViewport;
     const height = view.clientHeight ?? 800;
@@ -312,7 +360,7 @@ export class Driver {
       returnByValue: true,
     });
     const [y, inner, whole] = JSON.parse(at.result.value);
-    return { tab: id, scrolledTo: Math.round(y), pageHeight: whole, atEnd: y + inner >= whole - 2, atTop: y <= 0 };
+    return withHidden({ tab: id, scrolledTo: Math.round(y), pageHeight: whole, atEnd: y + inner >= whole - 2, atTop: y <= 0 }, hidden);
   }
 
   /**
@@ -326,6 +374,7 @@ export class Driver {
   async do_scroll_by({ direction, amount, within, tab }) {
     const id = this.tabOf(tab);
     await this.attach(id);
+    const hidden = await this.front(id);
     const way = String(direction ?? 'down').toLowerCase();
     if (!['up', 'down', 'left', 'right'].includes(way)) throw new Refused(`"${direction}" is not a direction: say up, down, left or right.`);
     const across = way === 'left' || way === 'right';
@@ -375,13 +424,14 @@ export class Driver {
     const answer = { tab: id, ...result.value };
     if (within) answer.within = within;
     if (!answer.moved) answer.note = `The ${answer.scrolled === 'box' ? 'box around ' + within : 'page'} did not move: it is at its end that way${answer.scrolled === 'page' && within ? ', and nothing around ' + within + ' scrolls on its own' : ''}.`;
-    return answer;
+    return withHidden(answer, hidden);
   }
 
   /** Scrolls until an element is in the middle of the view: the page, and any box it sits in. */
   async do_scroll_to({ ref, tab }) {
     const id = this.tabOf(tab);
     await this.attach(id);
+    const hidden = await this.front(id);
     const backendNodeId = this.nodeOf(ref);
     // Where it was drawn before and after: it moved if the page, or any box it sits in, scrolled.
     const before = await this.send(id, 'DOM.getBoxModel', { backendNodeId }).catch(() => null);
@@ -393,7 +443,7 @@ export class Driver {
     const moved = JSON.stringify(before?.model?.border ?? null) !== JSON.stringify(box?.model?.border ?? null);
     const answer = { tab: id, ref, scrolledTo: Math.round(y), moved, shown: !!box?.model };
     if (!box?.model) answer.note = `${ref} is not drawn - hidden, or in a closed part of the page - so there was nothing to bring into view.`;
-    return answer;
+    return withHidden(answer, hidden);
   }
 
   async do_back({ tab }) {
@@ -408,12 +458,21 @@ export class Driver {
 
   async do_screenshot({ tab }) {
     const id = this.tabOf(tab);
-    // A tab in the background is not drawn, so it is brought to the front of the agent's own window.
-    await chrome.tabs.update(id, { active: true });
     await this.attach(id);
+    const hidden = await this.front(id);
     // The marks are for a person watching; the agent asked for the page, so it gets the page.
     await this.unmark(id);
-    const shot = await this.send(id, 'Page.captureScreenshot', { format: 'jpeg', quality: 80 });
+    // Chrome waits for a frame to capture, and a window that is not drawn never makes one: without a bound
+    // the call would hang, the panel would stop asking for work, and the server would count the browser gone.
+    const shot = await Promise.race([
+      this.send(id, 'Page.captureScreenshot', { format: 'jpeg', quality: 80 }),
+      sleep(SHOT_TIMEOUT_MS).then(() => null),
+    ]);
+    if (!shot) {
+      throw new Refused(hidden
+        ? 'No picture: the agent\'s window is not being drawn - minimized, or covered by another window. Ask the person to keep the Orknux window visible, or use browser_snapshot.'
+        : 'No picture: Chrome did not draw the tab in time. Try again, or use browser_snapshot.');
+    }
     const page = await chrome.tabs.get(id);
     return { data: shot.data, mimeType: 'image/jpeg', tab: id, title: page.title, url: page.url };
   }
@@ -546,6 +605,24 @@ export class Driver {
     }
     await this.send(tabId, 'Input.dispatchKeyEvent', { type: event.text ? 'keyDown' : 'rawKeyDown', ...event });
     await this.send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: event.key, code: event.code, windowsVirtualKeyCode: event.windowsVirtualKeyCode });
+  }
+
+  /**
+   * Brings a tab to the front of the agent's own window - never the window
+   * itself, which would take the focus from whatever the person is doing - and
+   * says whether it is still not drawn. A tab behind another is hidden, and a
+   * hidden page runs no scroll events and no frames: a list that loads as it
+   * scrolls loads nothing, and a screenshot waits for ever. A window minimized
+   * or covered is hidden too, and only the person can change that.
+   */
+  async front(tabId) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab && !tab.active) {
+      await chrome.tabs.update(tabId, { active: true });
+      await sleep(SETTLE_MS);
+    }
+    const seen = await this.send(tabId, 'Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true }).catch(() => null);
+    return seen?.result?.value === 'hidden';
   }
 
   /** Waits for a tab to finish loading, or for the timeout. */

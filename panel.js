@@ -1,21 +1,14 @@
-// The connection: while this panel is open, ask the server for work, do it,
-// post the answer, ask again. Long polling over ordinary authenticated
-// requests, so nothing has to listen on this machine and any network that
-// lets the person reach Orknux lets this reach it too.
-
-import { Driver } from './driver.js';
+// The side panel: where a person connects, and a view of the connection the
+// service worker keeps (background.js says why it is kept there and not here).
+// Every window's panel shows the same one. An open panel is what lends the
+// browser: it holds a port to the worker, and the last one closing ends it.
 
 const VERSION = chrome.runtime.getManifest().version;
 // Said where the name is, so whoever is asked which version they run can read it off the panel.
 document.getElementById('version').textContent = VERSION;
-const WAIT_SECONDS = 25;
-const RETRY_MS = 3_000;
-const LOG_LENGTH = 100;
 
 const $ = (id) => document.getElementById(id);
 
-let running = false;
-let controller = null;
 // Show and Hide the access token: it is hidden by default, and showing it is how a pasted one is checked.
 $('show-token').addEventListener('click', () => {
   const shown = $('token').type === 'password';
@@ -25,61 +18,8 @@ $('show-token').addEventListener('click', () => {
   $('show-token').setAttribute('aria-label', shown ? 'Hide the access token' : 'Show the access token');
 });
 
-const driver = new Driver({ onUserStop: () => stop('You cancelled the debugging bar, so the browser was disconnected.') });
-
-function setState(text, kind) {
-  $('state').textContent = text;
-  $('state').className = 'state ' + kind;
-}
-
-function say(text) {
-  $('message').hidden = !text;
-  $('message').textContent = text ?? '';
-}
-
-function log(text, failed = false) {
-  const item = document.createElement('li');
-  if (failed) item.className = 'failed';
-  const time = document.createElement('time');
-  time.textContent = new Date().toLocaleTimeString();
-  item.append(time, text);
-  $('log').prepend(item);
-  while ($('log').children.length > LOG_LENGTH) $('log').lastChild.remove();
-}
-
-function describe(action, args) {
-  switch (action) {
-    case 'open': return `Opened ${args.url}`;
-    case 'click': return `Clicked ${args.ref}`;
-    case 'type': return `Typed into ${args.ref}${args.submit ? ' and pressed Enter' : ''}`;
-    case 'press': return `Pressed ${args.key}`;
-    case 'snapshot': return 'Read the page';
-    case 'query': return `Looked for ${args.selector}`;
-    case 'screenshot': return 'Took a screenshot';
-    case 'scroll': return `Scrolled ${args.direction ?? 'down'}`;
-    case 'scroll_by': return `Scrolled ${args.within ? args.within + ' ' : ''}${args.direction ?? 'down'}${args.amount ? ` by ${args.amount}px` : ''}`;
-    case 'scroll_to': return `Scrolled to ${args.ref}`;
-    case 'back': return 'Went back';
-    case 'close': return 'Closed a tab';
-    case 'tabs': return 'Listed its tabs';
-    default: return action;
-  }
-}
-
 function serverOf() {
   return $('server').value.trim().replace(/\/+$/, '');
-}
-
-async function request(path, init = {}) {
-  const token = $('token').value.trim();
-  return fetch(serverOf() + path, {
-    ...init,
-    headers: { ...(init.headers ?? {}), Authorization: `Bearer ${token}` },
-    // Its own credential and nothing else: Chrome would otherwise send the
-    // browser's Orknux sign-in along, and act as whoever is signed in there.
-    credentials: 'omit',
-    signal: controller?.signal,
-  });
 }
 
 /** A pairing code as shown in Orknux, K7P-4QX: any case, with or without its dash. */
@@ -121,8 +61,49 @@ async function pairWith(server, code) {
   return said.credential;
 }
 
+let port = null;
+// Whether this panel's person asked to be connected: if the worker is stopped and started again by Chrome, the
+// port breaks, and the panel connects it again rather than leaving them disconnected without having asked.
+let wanted = false;
+
+function draw(view) {
+  $('state').textContent = view.state;
+  $('state').className = 'state ' + view.kind;
+  $('message').hidden = !view.message;
+  $('message').textContent = view.message ?? '';
+  showConnected(view.connected);
+  const items = view.log.map(({ time, text, failed }) => {
+    const item = document.createElement('li');
+    if (failed) item.className = 'failed';
+    const at = document.createElement('time');
+    at.textContent = new Date(time).toLocaleTimeString();
+    item.append(at, text);
+    return item;
+  });
+  $('log').replaceChildren(...items);
+  if (view.connected) wanted = true;
+  else if (view.kind === 'off') wanted = false;
+}
+
+function open() {
+  port = chrome.runtime.connect({ name: 'panel' });
+  port.onMessage.addListener((message) => {
+    if (message?.type === 'view') draw(message.view);
+  });
+  port.onDisconnect.addListener(() => {
+    port = null;
+    setTimeout(async () => {
+      open();
+      if (!wanted) return;
+      const { server, token } = await chrome.storage.local.get(['server', 'token']);
+      if (server && token) port.postMessage({ type: 'connect', server, token });
+    }, 500);
+  });
+}
+open();
+
 async function connect() {
-  say(null);
+  $('message').hidden = true;
   splitPairingLink();
   const server = serverOf();
   let origin;
@@ -150,89 +131,15 @@ async function connect() {
       return;
     }
   }
-  await chrome.storage.local.set({ server, token: $('token').value.trim() });
-
-  controller = new AbortController();
-  setState('Connecting…', 'busy');
-  try {
-    const compatible = await fetch(`${server}/api/client/compatibility?client=${encodeURIComponent(VERSION)}`).then((r) => r.json());
-    if (compatible && compatible.compatible === false) {
-      setState('Not connected', 'off');
-      say(compatible.reason ?? 'This server and this extension do not work together.');
-      return;
-    }
-    const hello = await request('/api/browser/hello');
-    if (hello.status === 401) throw new Error('The server refused the token. Check it, or make a new one.');
-    if (!hello.ok) throw new Error(`The server answered ${hello.status}. Is it Orknux, and new enough to have browsers?`);
-    const { user } = await hello.json();
-    running = true;
-    showConnected(true);
-    setState(`Connected as ${user}`, 'on');
-    log(`Connected to ${origin} as ${user}`);
-    loop();
-  } catch (failed) {
-    setState('Not connected', 'off');
-    say(failed.message);
-  }
+  const token = $('token').value.trim();
+  await chrome.storage.local.set({ server, token });
+  wanted = true;
+  port.postMessage({ type: 'connect', server, token });
 }
 
-async function loop() {
-  while (running) {
-    let response;
-    try {
-      response = await request(`/api/browser/next?wait=${WAIT_SECONDS}&client=Chrome&version=${encodeURIComponent(VERSION)}`);
-    } catch (failed) {
-      if (!running) return;
-      setState('Reconnecting…', 'busy');
-      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
-      continue;
-    }
-    if (response.status === 401) {
-      stop('The server no longer accepts the token.');
-      return;
-    }
-    if (response.status === 204) {
-      if ($('state').classList.contains('busy')) setState('Connected', 'on');
-      continue;
-    }
-    if (!response.ok) {
-      setState('Reconnecting…', 'busy');
-      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
-      continue;
-    }
-    setState('Connected', 'on');
-    const command = await response.json();
-    await perform(command);
-  }
-}
-
-async function perform({ id, action, arguments: args }) {
-  let body;
-  try {
-    const result = await driver.run(action, args);
-    body = { result };
-    log(describe(action, args ?? {}));
-  } catch (failed) {
-    body = { error: failed.message || String(failed) };
-    log(`${describe(action, args ?? {})} - ${body.error}`, true);
-  }
-  const posted = await request(`/api/browser/answers/${encodeURIComponent(id)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }).catch(() => null);
-  if (posted?.status === 410) log('The agent had stopped waiting for that answer.', true);
-}
-
-function stop(reason) {
-  running = false;
-  controller?.abort();
-  controller = null;
-  driver.detachAll();
-  showConnected(false);
-  setState('Not connected', 'off');
-  if (reason) say(reason);
-  log('Disconnected');
+function say(text) {
+  $('message').hidden = !text;
+  $('message').textContent = text ?? '';
 }
 
 function showConnected(on) {
@@ -246,19 +153,16 @@ $('settings').addEventListener('submit', (event) => {
   event.preventDefault();
   connect();
 });
-$('disconnect').addEventListener('click', () => stop());
+$('disconnect').addEventListener('click', () => {
+  wanted = false;
+  port?.postMessage({ type: 'disconnect' });
+});
 
 chrome.storage.local.get(['server', 'token', 'showActions']).then(({ server, token, showActions }) => {
   if (server) $('server').value = server;
   if (token) $('token').value = token;
-  // On unless somebody turned it off: watching the agent is what the window is for.
-  driver.showActions = showActions !== false;
-  $('show-actions').checked = driver.showActions;
+  $('show-actions').checked = showActions !== false;
 });
 $('show-actions').addEventListener('change', () => {
-  driver.showActions = $('show-actions').checked;
-  chrome.storage.local.set({ showActions: driver.showActions });
+  chrome.storage.local.set({ showActions: $('show-actions').checked });
 });
-
-// Closing the panel ends the page and with it the loop; the debugger is let go of as it goes.
-window.addEventListener('pagehide', () => driver.detachAll());
