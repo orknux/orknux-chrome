@@ -34,6 +34,8 @@ const PAGE = `<!doctype html><title>Form page</title>
 <p id="out">nobody yet</p>
 <input id="enter" aria-label="Search" onkeydown="if(event.key==='Enter'){document.getElementById('out').textContent='searched ' + this.value}">
 <a href="/second.html">Second page</a>
+<table id="nutrition"><tr><td>Energy</td><td>190 kJ</td></tr><tr><td>Carbohydrate</td><td>4.8 g</td></tr><tr><td>Protein</td><td>3.2 g</td></tr></table>
+<span data-sku="A-17" hidden>kept out of sight</span>
 <div id="pane" style="height:60px;overflow:auto"><button id="inner">Inside the pane</button><div style="height:400px"></div><button id="deep">Deep in the pane</button></div>
 <div style="height:4000px"></div><p>The very end</p>`;
 
@@ -261,6 +263,37 @@ try {
 
   const small = (await command('snapshot', { maxCharacters: 120 })).result;
   check('a long page is cut and says so', !!small.cut && small.text.length <= 120, JSON.stringify(small));
+
+  {
+    const links = (await command('query', { selector: 'a' })).result;
+    const second = links.matches?.[0];
+    check('query finds a link with its text and its whole address', links.count === 1 && second?.text === 'Second page' &&
+      second.attributes?.href === `${BASE}/second.html` && /^e\d+$/.test(second.ref ?? ''), JSON.stringify(links));
+    check('and its ref is the one the snapshot gives', second?.ref === /\[(e\d+)\] link "Second page"/.exec(snap.text)?.[1], JSON.stringify(second));
+
+    const carbs = (await command('query', { selector: '#nutrition tr', text: 'carbo' })).result;
+    check('text narrows the matches to those containing it', carbs.count === 1 && /Carbohydrate\s*4\.8 g/.test(carbs.matches[0].text), JSON.stringify(carbs));
+
+    const cells = (await command('query', { selector: 'td', limit: 2 })).result;
+    check('limit keeps the first matches and says how many more there were', cells.count === 6 && cells.matches.length === 2 && /4 more/.test(cells.cut ?? ''), JSON.stringify(cells));
+
+    const sku = (await command('query', { selector: '[data-sku]', attributes: '*' })).result;
+    check('* answers every attribute, and an element not drawn says so',
+      sku.matches[0]?.attributes?.['data-sku'] === 'A-17' && 'hidden' in (sku.matches[0]?.attributes ?? {}) && sku.matches[0]?.shown === false, JSON.stringify(sku));
+
+    const greet = (await command('query', { selector: '#go' })).result.matches[0].ref;
+    await command('type', { ref: field, text: 'Query' });
+    await command('click', { ref: greet });
+    const greeted = (await command('snapshot', { find: 'hello' })).result;
+    check('a ref from query is clicked like one from a snapshot', greeted.text.includes('Hello Query'), greeted.text);
+
+    const none = (await command('query', { selector: 'video' })).result;
+    check('nothing matching is said in words', none.count === 0 && /Nothing on the page matches/.test(none.note ?? ''), JSON.stringify(none));
+
+    const broken = await command('query', { selector: 'a[' });
+    check('a selector that is not CSS is refused with the browser\'s reason', /could not be run/.test(broken.error ?? ''), JSON.stringify(broken));
+    await agentPage.waitForTimeout(1600);
+  }
 
   const scrolled = (await command('scroll', { direction: 'down' })).result;
   check('scroll moves down the page', scrolled.scrolledTo > 0, JSON.stringify(scrolled));

@@ -4,6 +4,16 @@ Each release's section is its notes, on GitHub, on orknux.ai and in the
 Chrome Web Store. Written before the tag: the release workflow refuses a tag
 with no section here, and one that is not `manifest.json`'s version.
 
+## 1.0.7
+
+### Added
+
+- Your agent can find elements on a page by a CSS selector (`browser_query`
+  on a server that has it): each one's text, the attributes it asks for - a
+  link's whole address, say - and a ref it can click or type into. For what
+  reading the page leaves out, like the address behind a link or a table's
+  cells.
+
 ## 1.0.6
 
 ### Added

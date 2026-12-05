@@ -54,6 +54,7 @@ function describe(action, args) {
     case 'type': return `Typed into ${args.ref}${args.submit ? ' and pressed Enter' : ''}`;
     case 'press': return `Pressed ${args.key}`;
     case 'snapshot': return 'Read the page';
+    case 'query': return `Looked for ${args.selector}`;
     case 'screenshot': return 'Took a screenshot';
     case 'scroll': return `Scrolled ${args.direction ?? 'down'}`;
     case 'scroll_by': return `Scrolled ${args.within ? args.within + ' ' : ''}${args.direction ?? 'down'}${args.amount ? ` by ${args.amount}px` : ''}`;

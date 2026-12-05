@@ -7,6 +7,7 @@
 // never in the person's tabs: a tab it did not open is refused.
 
 import { linesOf, render } from './snapshot.js';
+import { QUERY_SOURCE, HELD, askedOf, answerOf } from './query.js';
 
 const PROTOCOL = '1.3';
 const LOAD_TIMEOUT_MS = 20_000;
@@ -194,6 +195,41 @@ export class Driver {
       tab: id,
       lines: linesOf(nodes, { interactiveOnly: !!interactiveOnly }),
       find,
+      maxCharacters: Number(maxCharacters) || 20_000,
+    });
+  }
+
+  async do_query({ selector, text, attributes, limit, tab, maxCharacters }) {
+    const asked = askedOf({ selector, text, attributes, limit });
+    if (!asked.selector) throw new Refused('Give a CSS selector, like a.product or table td.');
+    const id = this.tabOf(tab);
+    await this.attach(id);
+    const contextId = await this.markWorld(id);
+    const found = await this.send(id, 'Runtime.evaluate', {
+      expression: `(${QUERY_SOURCE})(${JSON.stringify(asked)})`,
+      contextId,
+      returnByValue: true,
+    });
+    if (found.exceptionDetails) {
+      const said = found.exceptionDetails.exception?.description ?? found.exceptionDetails.text ?? 'it failed';
+      throw new Refused(`That selector could not be run: ${said.split('\n')[0]}`);
+    }
+    const { count, matches } = found.result.value;
+    // Each match's ref, from the elements the page kept: the node id a snapshot's refs are made of.
+    if (matches.length) {
+      const held = await this.send(id, 'Runtime.evaluate', { expression: `globalThis.${HELD}`, contextId });
+      const { result: items } = await this.send(id, 'Runtime.getProperties', { objectId: held.result.objectId, ownProperties: true });
+      for (const item of items) {
+        const at = Number(item.name);
+        if (!Number.isInteger(at) || at >= matches.length || !item.value?.objectId) continue;
+        const { node } = await this.send(id, 'DOM.describeNode', { objectId: item.value.objectId }).catch(() => ({ node: null }));
+        if (node?.backendNodeId) matches[at] = { ref: `e${node.backendNodeId}`, ...matches[at] };
+      }
+      await this.send(id, 'Runtime.evaluate', { expression: `delete globalThis.${HELD}`, contextId }).catch(() => {});
+    }
+    const page = await chrome.tabs.get(id);
+    return answerOf({
+      tab: id, title: page.title, url: page.url, selector: asked.selector, count, matches,
       maxCharacters: Number(maxCharacters) || 20_000,
     });
   }
@@ -405,7 +441,7 @@ export class Driver {
 
   nodeOf(ref) {
     const match = /^e(\d+)$/.exec(String(ref ?? '').trim());
-    if (!match) throw new Refused(`"${ref}" is not a ref. Refs look like e42 and come from browser_snapshot.`);
+    if (!match) throw new Refused(`"${ref}" is not a ref. Refs look like e42 and come from browser_snapshot or browser_query.`);
     return Number(match[1]);
   }
 
