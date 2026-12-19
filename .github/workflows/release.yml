@@ -55,14 +55,15 @@ jobs:
             exit 0
           fi
           file="dist/orknux-chrome-$version.zip"
-          jq -n --arg v "$version" --rawfile notes "$RUNNER_TEMP/notes.md" --arg s "$(sha256sum "$file" | cut -d' ' -f1)" --argjson n "$(stat -c %s "$file")" \
-            '{version: $v, changelog: $notes, files: [{platform: "any", sha256: $s, size: $n}]}' > "$RUNNER_TEMP/release.json"
+          # A single-file client: declared as a form (orknux-website's ClientReleaseApi), then its bytes sent to
+          # …/file from the offset the site reports as received. The multi-file JSON form is the Shell's, refused here.
           site="https://orknux.ai/api/client-releases/chrome"
-          answer="$(curl -sS --retry 4 -X POST "$site" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data "@$RUNNER_TEMP/release.json")"
-          jq -e '.files' <<<"$answer" >/dev/null 2>&1 || { echo "::warning::orknux.ai did not take $version: $answer"; exit 0; }
-          answer="$(curl -sS --retry 4 -X PUT "$site/$version/files/any?offset=$(jq -r '.files[0].received' <<<"$answer")" -H "Authorization: Bearer $TOKEN" \
+          answer="$(curl -sS --retry 4 -X POST "$site" -H "Authorization: Bearer $TOKEN" \
+            -F "version=$version" -F "sha256=$(sha256sum "$file" | cut -d' ' -f1)" -F "size=$(stat -c %s "$file")" -F "changelog=<$RUNNER_TEMP/notes.md")"
+          jq -e '.received' <<<"$answer" >/dev/null 2>&1 || { echo "::warning::orknux.ai did not take $version: $answer"; exit 0; }
+          answer="$(curl -sS --retry 4 -X PUT "$site/$version/file?offset=$(jq -r '.received' <<<"$answer")" -H "Authorization: Bearer $TOKEN" \
             -H 'Content-Type: application/octet-stream' --data-binary "@$file")"
-          jq -e '.files' <<<"$answer" >/dev/null 2>&1 || { echo "::warning::orknux.ai refused the zip: $answer"; exit 0; }
+          jq -e '.received' <<<"$answer" >/dev/null 2>&1 || { echo "::warning::orknux.ai refused the zip: $answer"; exit 0; }
           echo "$version is offered through orknux.ai: published $(jq -r '.published' <<<"$answer")"
 
       # The Chrome Web Store API, where its four secrets are set (STORE.md says how to get them): the zip uploaded to

@@ -50,6 +50,66 @@ chrome.storage.onChanged.addListener((changes) => {
   if (changes.showActions) driver.showActions = changes.showActions.newValue !== false;
 });
 
+// A pairing page open in a tab: Orknux's /pair/<code>, the link Connect a client makes and an agent sends from
+// Slack. Seen here, it is offered in the side panel - "Connect to <host>?" with the link filled in - and the toolbar
+// button wears a badge until it is used, the tab leaves the page or the code would have run out. Chrome opens a side
+// panel only from a click, so this is as far as it can go by itself: one click on the button, one on Connect.
+//
+// The page is known by its shape and its title, "Orknux", and nothing is asked of the server here: a server this
+// browser was never granted answers no request from the worker (no CORS header), and that is exactly the first
+// pairing. Connect is where the server is asked, and a page that only looked like Orknux's fails there in words.
+const PAIRING_PAGE = /^(https?:\/\/.+)\/pair\/([A-HJ-NP-Za-hj-np-z2-9]{3}-?[A-HJ-NP-Za-hj-np-z2-9]{3})\/?$/;
+// A code works for minutes (ten, unless the server is told otherwise); an offer outlives it by a margin, then goes.
+const PAIRING_OFFER_MS = 15 * 60_000;
+const BADGE_COLOUR = '#7b8cde';
+
+async function offered() {
+  const { pairing } = await chrome.storage.session.get(['pairing']);
+  if (pairing && Date.now() - pairing.at > PAIRING_OFFER_MS) {
+    await withdraw();
+    return null;
+  }
+  return pairing ?? null;
+}
+
+async function withdraw() {
+  await chrome.storage.session.remove('pairing');
+  await chrome.action.setBadgeText({ text: '' }).catch(() => {});
+  await chrome.action.setTitle({ title: 'Orknux' }).catch(() => {});
+}
+
+/** Whether a tab's title is Orknux's: the pairing page is "Orknux", a page inside it "<page> - Orknux". */
+const orknuxTitle = (title) => /^(.+ - )?Orknux$/.test(String(title ?? '').trim());
+
+/** Looks at what a tab shows now: a pairing page of an Orknux server is offered, and an offer whose tab moved on goes. */
+async function lookAt(tabId, url, title) {
+  const held = await offered();
+  const page = PAIRING_PAGE.exec(String(url ?? '').split(/[?#]/)[0]);
+  if (page === null || !orknuxTitle(title)) {
+    if (held?.tabId === tabId) await withdraw();
+    return;
+  }
+  const [, base, code] = page;
+  const link = `${base}/pair/${code.toUpperCase()}`;
+  if (held?.link === link) return;
+  // Already connected to that server: nothing to offer.
+  if (view.connected && server !== null && server.replace(/\/+$/, '') === base) return;
+  const host = new URL(base).host;
+  await chrome.storage.session.set({ pairing: { tabId, link, server: base, host, at: Date.now() } });
+  await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOUR }).catch(() => {});
+  await chrome.action.setBadgeText({ text: '1' }).catch(() => {});
+  await chrome.action.setTitle({ title: `Orknux: connect to ${host}? Click to open the panel.` }).catch(() => {});
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (change.url !== undefined || change.title !== undefined || change.status === 'complete') lookAt(tabId, tab.url, tab.title);
+});
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  if ((await offered())?.tabId === tabId) await withdraw();
+});
+// A worker started again finds an offer that ran out while it slept.
+offered();
+
 // The toolbar button opens the side panel, which is where a person connects and watches.
 chrome.runtime.onInstalled.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -154,6 +214,8 @@ async function connect(address, credential) {
     view.connected = true;
     setState(`Connected as ${user}`, 'on');
     log(`Connected to ${new URL(server).origin} as ${user}`);
+    // Connected: an offer of this server, or of the pairing link just used, has nothing left to offer.
+    withdraw();
     keepAlive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), KEEP_ALIVE_MS);
     loop(++generation);
   } catch (failed) {
@@ -219,6 +281,15 @@ async function perform({ id, action, arguments: args }) {
 function stop(reason) {
   const was = running;
   running = false;
+  // Said to the server, so it shows the browser gone at once - Slack's Home tab, the corner - rather than when its
+  // wait runs out. Its own request, not the loop's: the loop's is being cut off. Nobody waits on the answer.
+  if (was && server && token) {
+    fetch(server + '/api/browser/bye?client=Chrome', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: 'omit',
+    }).catch(() => {});
+  }
   controller?.abort();
   controller = null;
   clearInterval(keepAlive);

@@ -66,6 +66,31 @@ let port = null;
 // port breaks, and the panel connects it again rather than leaving them disconnected without having asked.
 let wanted = false;
 
+// The pairing page a tab shows, as the worker offers it (background.js); null when there is nothing to offer.
+const PAIRING_OFFER_MS = 15 * 60_000;
+let offer = null;
+let connectedNow = false;
+
+function showOffer(pairing) {
+  offer = pairing && Date.now() - pairing.at <= PAIRING_OFFER_MS && !connectedNow ? pairing : null;
+  $('offer').hidden = offer === null;
+  if (offer === null) return;
+  $('offer-title').textContent = `Connect to ${offer.host}?`;
+  $('offer-link').textContent = offer.link;
+  if (!$('server').disabled) {
+    $('server').value = offer.link;
+    $('token').value = '';
+  }
+}
+
+$('offer-connect').addEventListener('click', () => {
+  if (offer === null) return;
+  $('server').value = offer.link;
+  $('token').value = '';
+  // Straight on, with no wait in between: the permission for the server is asked inside this click.
+  connect();
+});
+
 function draw(view) {
   $('state').textContent = view.state;
   $('state').className = 'state ' + view.kind;
@@ -81,6 +106,10 @@ function draw(view) {
     return item;
   });
   $('log').replaceChildren(...items);
+  if (view.connected !== connectedNow) {
+    connectedNow = view.connected;
+    if (connectedNow) showOffer(null);
+  }
   if (view.connected) wanted = true;
   else if (view.kind === 'off') wanted = false;
 }
@@ -162,6 +191,11 @@ chrome.storage.local.get(['server', 'token', 'showActions']).then(({ server, tok
   if (server) $('server').value = server;
   if (token) $('token').value = token;
   $('show-actions').checked = showActions !== false;
+  // After the stored server, so a pairing page open in a tab is what the form holds.
+  return chrome.storage.session.get(['pairing']);
+}).then(({ pairing }) => showOffer(pairing));
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session' && changes.pairing) showOffer(changes.pairing.newValue ?? null);
 });
 $('show-actions').addEventListener('change', () => {
   chrome.storage.local.set({ showActions: $('show-actions').checked });

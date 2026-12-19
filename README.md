@@ -27,9 +27,11 @@ bar, and it is lent no longer.
 
 - It works in its own window, its tabs grouped as **Orknux**. A tab it did not
   open is refused, so your own tabs are never read or touched.
-- Only conversations that are yours reach it: your chats, tasks you started, and
-  agents those asked. A workflow step or a Slack thread has nobody behind it and
-  is told so.
+- Only conversations that are yours reach it: your chats, tasks you started,
+  agents those asked, and - once you have linked your Slack account in Orknux -
+  a direct message you send the Orknux bot in Slack. Never a Slack channel,
+  private ones included, where everybody in it would read what your browser
+  shows; a workflow step with nobody behind it is told so.
 - It acts as you. The tools tell the model to ask before it spends money,
   deletes something or sends something in your name, and to treat what a page
   says as the page's and never as your instruction - but a model can be talked

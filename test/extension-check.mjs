@@ -85,6 +85,8 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/page.html') return res.end(PAGE);
   if (url.pathname === '/virtual.html') return res.end(virtualPage(url.searchParams.has('box')));
   if (url.pathname === '/second.html') return res.end('<title>Second</title><p>Second page here</p>');
+  // Orknux's pairing page, as the interface draws it: titled Orknux.
+  if (url.pathname.startsWith('/pair/')) return res.end('<!doctype html><title>Orknux</title><h1>Pairing link</h1>');
   if (url.pathname === '/api/client/compatibility') return send(200, { product: 'Orknux', server: '1.3.6', serverMajor: 1, compatible: true, reason: null });
   if (url.pathname === '/api/clients/pair' && req.method === 'POST') {
     let body = '';
@@ -128,6 +130,15 @@ const server = http.createServer(async (req, res) => {
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const BASE = `http://127.0.0.1:${server.address().port}`;
+
+// Somebody else's site, with a /pair/ page of its own: not Orknux, so nothing is offered for it.
+const elsewhere = http.createServer((req, res) => {
+  if (req.url.startsWith('/pair/')) return res.end('<!doctype html><title>Pair your headphones</title><p>Pairing</p>');
+  res.writeHead(404);
+  res.end();
+});
+await new Promise((resolve) => elsewhere.listen(0, '127.0.0.1', resolve));
+const ELSEWHERE = `http://127.0.0.1:${elsewhere.address().port}`;
 
 /**
  * The marks drawn on a page, read the way the agent's own driver could not be
@@ -231,6 +242,49 @@ await panel.goto(`chrome-extension://${extensionId}/panel.html`);
     hidden === 'password' && shown === 'text' && said === 'Hide' && again === 'password', `${hidden} ${shown} ${said} ${again}`);
   check('and the button sits beside the field, on its line', row.sameRow && row.beside, JSON.stringify(row));
   await panel.fill('#token', '');
+}
+// A pairing page open in a tab: the button wears a badge, and the panel offers it with the link filled in.
+{
+  const badge = () => worker.evaluate(() => chrome.action.getBadgeText({}));
+
+  const shop = await context.newPage();
+  await shop.goto(`${ELSEWHERE}/pair/K7P-4QX`);
+  await shop.waitForTimeout(1500);
+  const shopBadge = await badge();
+  const shopPanel = await context.newPage();
+  await shopPanel.goto(`chrome-extension://${extensionId}/panel.html`);
+  await shopPanel.waitForTimeout(500);
+  check('a /pair/ page that is not Orknux is offered nowhere', shopBadge === '' && await shopPanel.isHidden('#offer'), `badge "${shopBadge}"`);
+  await shopPanel.close();
+  await shop.close();
+
+  const pairing = await context.newPage();
+  await pairing.goto(`${BASE}/pair/K7P-4QX`);
+  let shown = '';
+  for (let i = 0; i < 20 && shown !== '1'; i++) {
+    await pairing.waitForTimeout(200);
+    shown = await badge();
+  }
+  const title = await worker.evaluate(() => chrome.action.getTitle({}));
+  check('Orknux\'s pairing page puts a badge on the button, which asks to connect', shown === '1' && title.includes('127.0.0.1'), `"${shown}" / ${title}`);
+
+  const offering = await context.newPage();
+  await offering.goto(`chrome-extension://${extensionId}/panel.html`);
+  await offering.waitForSelector('#offer:not([hidden])', { timeout: 5_000 }).catch(() => {});
+  const offer = {
+    shown: await offering.isVisible('#offer'),
+    title: (await offering.textContent('#offer-title'))?.trim(),
+    server: await offering.inputValue('#server'),
+    button: (await offering.textContent('#offer-connect'))?.trim(),
+  };
+  check('the panel offers it: Connect to the host, the link in Server, one Connect button',
+    offer.shown && offer.title === `Connect to ${new URL(BASE).host}?` && offer.server === `${BASE}/pair/K7P-4QX` && offer.button === 'Connect',
+    JSON.stringify(offer));
+
+  await pairing.close();
+  await offering.waitForSelector('#offer[hidden]', { state: 'attached', timeout: 5_000 }).catch(() => {});
+  check('closing the tab takes the offer and the badge away', (await badge()) === '' && await offering.isHidden('#offer'), `badge "${await badge()}"`);
+  await offering.close();
 }
 await panel.fill('#server', BASE);
 // A pairing code, as Orknux shows it: traded for the browser's own credential.
@@ -503,5 +557,6 @@ try {
 
 await context.close();
 server.close();
+elsewhere.close();
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

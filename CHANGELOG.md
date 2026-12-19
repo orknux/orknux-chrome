@@ -4,6 +4,30 @@ Each release's section is its notes, on GitHub, on orknux.ai and in the
 Chrome Web Store. Written before the tag: the release workflow refuses a tag
 with no section here, and one that is not `manifest.json`'s version.
 
+## 1.0.10
+
+### Added
+
+- **Pairing without pasting.** Open a pairing link from Orknux - from
+  Preferences › Connected clients, or the one an agent sends you in Slack - and
+  the Orknux button in the toolbar shows a badge. Click it: the side panel asks
+  "Connect to <your server>?" with the link already filled in, and Connect
+  connects. Only a page that is Orknux's pairing page is offered, and the offer
+  goes when the tab leaves the page, the link is used, or it would have run out.
+  Chrome opens the side panel only from a click, so the click on the button is
+  still yours.
+
+### Changed
+
+- **Disconnect is said to the server.** Disconnecting, or closing the side
+  panel, tells Orknux at once, so it - and Slack's Home tab - shows the browser
+  gone straight away rather than about a minute later.
+
+### Fixed
+
+- The release reaches orknux.ai as well as GitHub and the Web Store: it was sent
+  in the form orknux.ai takes only from a client with several files.
+
 ## 1.0.8
 
 ### Added

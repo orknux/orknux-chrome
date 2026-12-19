@@ -11,6 +11,13 @@
     <span id="state" class="state off">Not connected</span>
   </header>
 
+  <!-- A pairing page open in a tab, which the worker saw: the link filled in, one click to connect. -->
+  <div id="offer" class="offer" hidden data-testid="pairing-offer">
+    <p class="offer-title" id="offer-title">Connect to this server?</p>
+    <p class="hint">A pairing link is open in a tab: <span id="offer-link" class="offer-link"></span></p>
+    <button id="offer-connect" type="button">Connect</button>
+  </div>
+
   <form id="settings">
     <label>Pairing link or server
       <!-- text, not url: a pasted pairing link is split before anything checks it. -->
